@@ -1,0 +1,10 @@
+# macOS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+
+# 테스트용 압축 파일 제외
+*.zip
+*.cbz
+test-*

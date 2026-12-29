@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="apple-mobile-web-app-title" content="만화 뷰어" />
+  <title>폴드 만화 뷰어</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css?v=2" />
+</head>
+<body>
+  <input
+    type="file"
+    id="file-input"
+    multiple
+    accept=".zip,.cbz,application/zip"
+    hidden
+  />
+  <input
+    type="file"
+    id="folder-input"
+    webkitdirectory
+    directory
+    multiple
+    hidden
+  />
+
+  <div id="app" class="app">
+    <!-- ==================== 초기 파일 선택 화면 ==================== -->
+    <section id="welcome-screen" class="welcome-screen" aria-label="만화 파일 열기">
+      <div class="welcome-card">
+        <div class="welcome-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11a2 2 0 0 1 2 2v16a1.5 1.5 0 0 0-1.5-1.5h-7A2.5 2.5 0 0 1 2 17V5.5z" />
+            <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13a2 2 0 0 0-2 2v16a1.5 1.5 0 0 1 1.5-1.5h7A2.5 2.5 0 0 0 22 17V5.5z" />
+          </svg>
+        </div>
+        <h1 class="welcome-title">폴드 만화 뷰어</h1>
+        <p class="welcome-sub">갤럭시 Z 폴드4 펼친 화면 전용 · 완전 오프라인 로컬 ZIP / CBZ 뷰어</p>
+
+        <button type="button" id="btn-open-initial" class="open-primary-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          <span>파일 열기 / 여러 권 선택</span>
+        </button>
+
+        <button type="button" id="btn-open-folder-initial" class="open-secondary-btn">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>폴더 열기 (보조)</span>
+        </button>
+
+        <div class="touch-guide" aria-label="터치 조작 안내">
+          <div class="guide-zone">
+            <strong>좌측 35%</strong>
+            <span>다음/이전</span>
+          </div>
+          <div class="guide-zone is-center">
+            <strong>중앙 30%</strong>
+            <span>메뉴 토글</span>
+          </div>
+          <div class="guide-zone">
+            <strong>우측 35%</strong>
+            <span>이전/다음</span>
+          </div>
+        </div>
+        <p class="welcome-note">파일은 서버로 전송되지 않고 기기 내에서만 처리됩니다.</p>
+      </div>
+    </section>
+
+    <!-- ==================== 만화 뷰어 스테이지 ==================== -->
+    <main id="viewer-stage" class="viewer-stage" hidden aria-label="만화 보기 영역">
+      <div id="spread-container" class="spread-container">
+        <div id="slot-left" class="page-slot is-left">
+          <img id="img-left" class="page-img" alt="" draggable="false" />
+        </div>
+        <div id="slot-right" class="page-slot is-right">
+          <img id="img-right" class="page-img" alt="" draggable="false" />
+        </div>
+      </div>
+
+      <!-- 3분할 투명 터치 영역 (좌 35% / 중 30% / 우 35%) -->
+      <div id="touch-layer" class="touch-layer" aria-label="페이지 이동 및 메뉴 터치 영역">
+        <button type="button" id="zone-left" class="touch-zone zone-left" aria-label="좌측 영역 터치"></button>
+        <button type="button" id="zone-center" class="touch-zone zone-center" aria-label="메뉴 표시 전환"></button>
+        <button type="button" id="zone-right" class="touch-zone zone-right" aria-label="우측 영역 터치"></button>
+      </div>
+
+      <!-- 로딩 인디케이터 -->
+      <div id="loading-overlay" class="loading-overlay" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="loading-text" class="loading-text">압축 파일 읽는 중...</span>
+      </div>
+
+      <!-- 상단 HUD 오버레이 -->
+      <header id="hud-top" class="hud hud-top is-hidden">
+        <div class="hud-top-left">
+          <span id="vol-indicator" class="vol-indicator" hidden>1/1권</span>
+          <span id="file-title" class="file-title">파일명</span>
+          <span id="page-indicator" class="page-indicator">0 / 0</span>
+        </div>
+        <div class="hud-top-actions">
+          <button type="button" id="btn-open-another" class="hud-action-btn">
+            파일 선택
+          </button>
+          <button type="button" id="btn-open-folder" class="hud-action-btn is-secondary">
+            폴더
+          </button>
+        </div>
+      </header>
+
+      <!-- 하단 HUD 오버레이 -->
+      <footer id="hud-bottom" class="hud hud-bottom is-hidden">
+        <div class="slider-row">
+          <span id="slider-current" class="slider-label">1p</span>
+          <input
+            type="range"
+            id="page-slider"
+            class="page-slider"
+            min="1"
+            max="1"
+            value="1"
+            aria-label="페이지 이동 슬라이더"
+          />
+          <span id="slider-total" class="slider-label">1p</span>
+        </div>
+
+        <div class="controls-row">
+          <button type="button" id="btn-toggle-view" class="hud-toggle-btn is-active">
+            <span class="toggle-title">보기</span>
+            <strong id="label-view">2쪽 펼침</strong>
+          </button>
+
+          <button type="button" id="btn-toggle-cover" class="hud-toggle-btn is-active">
+            <span class="toggle-title">표지 오프셋</span>
+            <strong id="label-cover">ON</strong>
+          </button>
+
+          <button type="button" id="btn-toggle-dir" class="hud-toggle-btn is-active">
+            <span class="toggle-title">넘김 방향</span>
+            <strong id="label-dir">우→좌 (일만)</strong>
+          </button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- 토스트 알림 -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="./lib/jszip.min.js"></script>
+  <script src="./app.js?v=2"></script>
+</body>
+</html>
