@@ -1,8 +1,15 @@
 const PREFS_STORAGE_KEY = "fold_comic_prefs_v1";
 const PROGRESS_KEY_PREFIX = "fold_comic_progress_";
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp)$/i;
-const ARCHIVE_EXT_REGEX = /\.(zip|cbz)$/i;
+const TEXT_EXT_REGEX = /\.txt$/i;
+const SUPPORTED_FILE_REGEX = /\.(zip|cbz|txt)$/i;
 const PRELOAD_RADIUS = 2;
+
+const TEXT_THEMES = ["dark", "sepia", "light"];
+const TEXT_THEME_LABELS = { dark: "다크", sepia: "세피아", light: "라이트" };
+const TEXT_FONT_MIN = 14;
+const TEXT_FONT_MAX = 28;
+const TEXT_FONT_STEP = 2;
 
 const naturalCollator = new Intl.Collator(undefined, {
   numeric: true,
@@ -10,6 +17,7 @@ const naturalCollator = new Intl.Collator(undefined, {
 });
 
 const state = {
+  readerMode: "comic", // "comic" | "text"
   playlist: [], // Natural Sort된 File 배열 (여러 권 / 폴더 선택)
   currentVolIndex: -1, // 현재 재생목록 인덱스
   isSwitchingVolume: false,
@@ -22,6 +30,13 @@ const state = {
   autoSpread: true, // true: 가로 이미지(naturalWidth > naturalHeight) 자동 단독 표시
   coverOffset: true, // true: 1p 단독 후 2-3, 4-5 / false: 1-2, 3-4
   direction: "rtl", // "rtl" (우->좌 일본만화) | "ltr" (좌->우 한국만화)
+  // 텍스트 뷰어 전용 상태
+  rawTextBytes: null, // Uint8Array (인코딩 즉시 재디코딩용)
+  textEncoding: "utf-8", // "utf-8" | "euc-kr"
+  textTheme: "dark", // "dark" | "sepia" | "light"
+  textFontSize: 18, // 14 ~ 28
+  textScrollRatio: 0, // 0 ~ 1
+  scrollSaveTimer: null,
   hudVisible: false,
   renderToken: 0,
   urlCache: new Map(), // pageIndex -> objectUrl
@@ -48,6 +63,16 @@ function loadPrefs() {
     if (parsed.direction === "rtl" || parsed.direction === "ltr") {
       state.direction = parsed.direction;
     }
+    if (TEXT_THEMES.includes(parsed.textTheme)) {
+      state.textTheme = parsed.textTheme;
+    }
+    if (
+      Number.isInteger(parsed.textFontSize) &&
+      parsed.textFontSize >= TEXT_FONT_MIN &&
+      parsed.textFontSize <= TEXT_FONT_MAX
+    ) {
+      state.textFontSize = parsed.textFontSize;
+    }
   } catch (_) {}
 }
 
@@ -59,7 +84,9 @@ function savePrefs() {
         viewMode: state.viewMode,
         autoSpread: state.autoSpread,
         coverOffset: state.coverOffset,
-        direction: state.direction
+        direction: state.direction,
+        textTheme: state.textTheme,
+        textFontSize: state.textFontSize
       })
     );
   } catch (_) {}
@@ -80,10 +107,41 @@ function loadSavedProgress(fileKey, totalPages) {
   return 0;
 }
 
-function saveProgress() {
-  if (!state.fileKey || state.entries.length === 0) return;
+function loadSavedTextProgress(fileKey) {
   try {
-    localStorage.setItem(state.fileKey, String(state.currentPage));
+    const raw = localStorage.getItem(fileKey);
+    if (!raw) return { ratio: 0, encoding: null };
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.type === "text") {
+      const ratio =
+        typeof parsed.ratio === "number" && parsed.ratio >= 0 && parsed.ratio <= 1
+          ? parsed.ratio
+          : 0;
+      const encoding =
+        parsed.encoding === "utf-8" || parsed.encoding === "euc-kr"
+          ? parsed.encoding
+          : null;
+      return { ratio, encoding };
+    }
+  } catch (_) {}
+  return { ratio: 0, encoding: null };
+}
+
+function saveProgress() {
+  if (!state.fileKey) return;
+  try {
+    if (state.readerMode === "text") {
+      localStorage.setItem(
+        state.fileKey,
+        JSON.stringify({
+          type: "text",
+          ratio: Math.round(state.textScrollRatio * 10000) / 10000,
+          encoding: state.textEncoding
+        })
+      );
+    } else if (state.entries.length > 0) {
+      localStorage.setItem(state.fileKey, String(state.currentPage));
+    }
   } catch (_) {}
 }
 
@@ -407,10 +465,50 @@ async function renderSpread(spread, token) {
 }
 
 function updateHudUI(spread = state.currentSpread) {
-  const total = state.entries.length;
   const volIndicatorEl = document.getElementById("vol-indicator");
   const fileTitleEl = document.getElementById("file-title");
   const pageIndicatorEl = document.getElementById("page-indicator");
+
+  if (volIndicatorEl) {
+    if (state.playlist.length > 0 && state.currentVolIndex >= 0) {
+      volIndicatorEl.textContent = `${state.currentVolIndex + 1}/${state.playlist.length}권`;
+      volIndicatorEl.hidden = false;
+    } else {
+      volIndicatorEl.hidden = true;
+    }
+  }
+
+  if (fileTitleEl) fileTitleEl.textContent = state.fileName || "";
+
+  if (state.readerMode === "text") {
+    const pct = Math.round(state.textScrollRatio * 100);
+    if (pageIndicatorEl) pageIndicatorEl.textContent = `${pct}%`;
+
+    const textSlider = document.getElementById("text-slider");
+    const textSliderCurrent = document.getElementById("text-slider-current");
+    const labelTheme = document.getElementById("label-text-theme");
+    const labelFontSize = document.getElementById("label-font-size");
+    const labelEncoding = document.getElementById("label-text-encoding");
+    const btnHudNextVol = document.getElementById("btn-hud-next-vol");
+    const labelHudNextVol = document.getElementById("label-hud-next-vol");
+
+    if (textSlider) textSlider.value = String(Math.round(state.textScrollRatio * 1000));
+    if (textSliderCurrent) textSliderCurrent.textContent = `${pct}%`;
+    if (labelTheme) labelTheme.textContent = TEXT_THEME_LABELS[state.textTheme] || "다크";
+    if (labelFontSize) labelFontSize.textContent = `${state.textFontSize}px`;
+    if (labelEncoding) labelEncoding.textContent = state.textEncoding.toUpperCase();
+
+    const hasNextVol =
+      state.currentVolIndex >= 0 && state.currentVolIndex + 1 < state.playlist.length;
+    if (btnHudNextVol && labelHudNextVol) {
+      btnHudNextVol.disabled = !hasNextVol;
+      btnHudNextVol.classList.toggle("is-active", hasNextVol);
+      labelHudNextVol.textContent = hasNextVol ? "다음 권 →" : "마지막 권";
+    }
+    return;
+  }
+
+  const total = state.entries.length;
   const sliderEl = document.getElementById("page-slider");
   const sliderCurrentEl = document.getElementById("slider-current");
   const sliderTotalEl = document.getElementById("slider-total");
@@ -423,17 +521,6 @@ function updateHudUI(spread = state.currentSpread) {
   const labelCover = document.getElementById("label-cover");
   const btnDir = document.getElementById("btn-toggle-dir");
   const labelDir = document.getElementById("label-dir");
-
-  if (volIndicatorEl) {
-    if (state.playlist.length > 0 && state.currentVolIndex >= 0) {
-      volIndicatorEl.textContent = `${state.currentVolIndex + 1}/${state.playlist.length}권`;
-      volIndicatorEl.hidden = false;
-    } else {
-      volIndicatorEl.hidden = true;
-    }
-  }
-
-  if (fileTitleEl) fileTitleEl.textContent = state.fileName || "";
 
   let spreadLabel = "0";
   if (spread.length === 1) {
@@ -547,52 +634,223 @@ async function toggleFullscreen() {
   }
 }
 
-/* ==================== ZIP / CBZ PLAYLIST & LOADING ==================== */
-function formatVolumeTitle(filename) {
-  return String(filename || "").replace(/\.(zip|cbz)$/i, "");
+/* ==================== READER MODE SWITCH & TEXT VIEWER ==================== */
+function setReaderMode(mode) {
+  state.readerMode = mode;
+  const isText = mode === "text";
+
+  document.getElementById("spread-container").hidden = isText;
+  document.getElementById("touch-layer").hidden = isText;
+  document.getElementById("text-stage").hidden = !isText;
+  document.getElementById("hud-comic-controls").hidden = isText;
+  document.getElementById("hud-text-controls").hidden = !isText;
 }
 
-function isValidArchiveFile(file) {
+function applyTextAppearance() {
+  const stage = document.getElementById("text-stage");
+  const body = document.getElementById("text-body");
+  if (stage) stage.dataset.theme = state.textTheme;
+  if (body) body.style.setProperty("--text-font-size", `${state.textFontSize}px`);
+}
+
+function decodeTextBytes(bytes, forcedEncoding = null) {
+  if (!bytes || bytes.length === 0) {
+    return { text: "", encoding: "utf-8" };
+  }
+
+  const hasUtf8Bom =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+  if (forcedEncoding === "euc-kr") {
+    try {
+      return {
+        text: new TextDecoder("euc-kr").decode(bytes),
+        encoding: "euc-kr"
+      };
+    } catch (_) {
+      return { text: new TextDecoder("utf-8").decode(bytes), encoding: "utf-8" };
+    }
+  }
+
+  if (forcedEncoding === "utf-8" || hasUtf8Bom) {
+    return {
+      text: new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""),
+      encoding: "utf-8"
+    };
+  }
+
+  // 자동 감지: UTF-8 fatal 디코딩 시도 후 실패/깨짐 시 EUC-KR 폴백
+  try {
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (!decoded.includes("\uFFFD")) {
+      return { text: decoded.replace(/^\uFEFF/, ""), encoding: "utf-8" };
+    }
+  } catch (_) {
+    // Fall through to EUC-KR
+  }
+
+  try {
+    return {
+      text: new TextDecoder("euc-kr").decode(bytes),
+      encoding: "euc-kr"
+    };
+  } catch (_) {
+    return { text: new TextDecoder("utf-8").decode(bytes), encoding: "utf-8" };
+  }
+}
+
+function getTextScrollRatio() {
+  const stage = document.getElementById("text-stage");
+  if (!stage) return 0;
+  const maxScroll = stage.scrollHeight - stage.clientHeight;
+  if (maxScroll <= 0) return 0;
+  return Math.max(0, Math.min(1, stage.scrollTop / maxScroll));
+}
+
+function setTextScrollRatio(ratio) {
+  const stage = document.getElementById("text-stage");
+  if (!stage) return;
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const maxScroll = stage.scrollHeight - stage.clientHeight;
+  stage.scrollTop = maxScroll > 0 ? Math.round(maxScroll * clamped) : 0;
+  state.textScrollRatio = clamped;
+}
+
+function updateTextVolumeFooter() {
+  const footer = document.getElementById("text-vol-footer");
+  const prevBtn = document.getElementById("btn-text-prev-vol");
+  const nextBtn = document.getElementById("btn-text-next-vol");
+  if (!footer || !prevBtn || !nextBtn) return;
+
+  const hasPrev = state.currentVolIndex > 0;
+  const hasNext =
+    state.currentVolIndex >= 0 && state.currentVolIndex + 1 < state.playlist.length;
+
+  prevBtn.hidden = !hasPrev;
+  nextBtn.hidden = !hasNext;
+  footer.hidden = !hasPrev && !hasNext;
+}
+
+function openAdjacentVolume(delta) {
+  if (state.isSwitchingVolume) return;
+  const nextIdx = state.currentVolIndex + delta;
+  if (nextIdx < 0 || nextIdx >= state.playlist.length) {
+    showToast(delta > 0 ? "마지막 권입니다" : "첫 권입니다");
+    return;
+  }
+  const targetFile = state.playlist[nextIdx];
+  const title = formatVolumeTitle(targetFile.name);
+  state.currentVolIndex = nextIdx;
+  openComicFile(targetFile, {
+    startMode: delta > 0 ? "first" : "last",
+    customToast: `${delta > 0 ? "다음 권" : "이전 권"}: ${title}`
+  });
+}
+
+function openTextContent(file, bytes, { startMode = "resume", customToast = "" } = {}) {
+  state.fileKey = makeFileKey(file);
+  state.fileName = formatVolumeTitle(file.name);
+  state.entries = [];
+  state.currentSpread = [];
+  state.rawTextBytes = bytes;
+
+  const saved = loadSavedTextProgress(state.fileKey);
+  const { text, encoding } = decodeTextBytes(bytes, saved.encoding);
+  state.textEncoding = encoding;
+
+  setReaderMode("text");
+  applyTextAppearance();
+
+  const textBody = document.getElementById("text-body");
+  if (textBody) textBody.textContent = text;
+  updateTextVolumeFooter();
+
+  let targetRatio = 0;
+  let resumed = false;
+  if (startMode === "last") {
+    targetRatio = 1;
+  } else if (startMode === "resume" && saved.ratio > 0) {
+    targetRatio = saved.ratio;
+    resumed = true;
+  }
+
+  setHudVisible(false);
+
+  requestAnimationFrame(() => {
+    setTextScrollRatio(targetRatio);
+    saveProgress();
+    updateHudUI();
+  });
+
+  if (customToast) {
+    showToast(customToast);
+  } else if (resumed) {
+    showToast(`이전 위치(${Math.round(targetRatio * 100)}%)부터 이어봅니다`);
+  } else {
+    showToast(`텍스트 열림 (${encoding.toUpperCase()})`);
+  }
+}
+
+/* ==================== ZIP / CBZ / TXT PLAYLIST & LOADING ==================== */
+function formatVolumeTitle(filename) {
+  return String(filename || "").replace(/\.(zip|cbz|txt)$/i, "");
+}
+
+function isValidSupportedFile(file) {
   if (!file || !file.name) return false;
   const relPath = file.webkitRelativePath || file.name;
   if (/(^|\/)__MACOSX(\/|$)/i.test(relPath)) return false;
   const segments = relPath.split("/");
   if (segments.some((seg) => seg.startsWith("."))) return false;
-  return ARCHIVE_EXT_REGEX.test(file.name);
+  return SUPPORTED_FILE_REGEX.test(file.name);
 }
 
 function loadPlaylistFiles(fileList) {
-  const archives = Array.from(fileList || []).filter(isValidArchiveFile);
-  if (archives.length === 0) {
-    showToast("지원하는 .zip / .cbz 파일이 없습니다");
+  const files = Array.from(fileList || []).filter(isValidSupportedFile);
+  if (files.length === 0) {
+    showToast("지원하는 .zip / .cbz / .txt 파일이 없습니다");
     return;
   }
 
   // 파일명 기준 Natural Sort (1권, 2권, ..., 10권)
-  archives.sort((a, b) => naturalCollator.compare(a.name, b.name));
+  files.sort((a, b) => naturalCollator.compare(a.name, b.name));
 
-  state.playlist = archives;
+  state.playlist = files;
   state.currentVolIndex = 0;
 
-  openComicFile(archives[0], { startMode: "resume" });
+  openComicFile(files[0], { startMode: "resume" });
 }
 
-function isValidImageEntry(entry) {
+function isValidEntryPath(entry) {
   if (!entry || entry.dir) return false;
   const path = entry.name || "";
-  // __MACOSX 및 숨김 파일/폴더(.*) 제외
   if (/(^|\/)__MACOSX(\/|$)/i.test(path)) return false;
   const segments = path.split("/");
   if (segments.some((seg) => seg.startsWith("."))) return false;
-  return IMAGE_EXT_REGEX.test(path);
+  return true;
+}
+
+function isValidImageEntry(entry) {
+  return isValidEntryPath(entry) && IMAGE_EXT_REGEX.test(entry.name || "");
+}
+
+function isValidTextEntry(entry) {
+  return isValidEntryPath(entry) && TEXT_EXT_REGEX.test(entry.name || "");
+}
+
+function concatUint8Arrays(chunks) {
+  const totalLen = chunks.reduce((sum, arr) => sum + arr.length, 0);
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  chunks.forEach((arr) => {
+    merged.set(arr, offset);
+    offset += arr.length;
+  });
+  return merged;
 }
 
 async function openComicFile(file, { startMode = "resume", customToast = "" } = {}) {
   if (!file) return;
-  if (typeof JSZip === "undefined") {
-    showToast("JSZip 라이브러리를 불러오지 못했습니다");
-    return;
-  }
 
   state.isSwitchingVolume = true;
 
@@ -601,34 +859,72 @@ async function openComicFile(file, { startMode = "resume", customToast = "" } = 
   if (welcomeScreen) welcomeScreen.hidden = true;
   if (viewerStage) viewerStage.hidden = false;
 
-  setLoading(true, "ZIP 목록 분석 중...");
-  // 직전 권의 모든 ObjectURL 즉시 해제
+  setLoading(true, TEXT_EXT_REGEX.test(file.name) ? "텍스트 파일 읽는 중..." : "압축 파일 분석 중...");
+  // 직전 권의 모든 ObjectURL 및 텍스트 버퍼 즉시 해제
   revokeAllUrls();
+  state.rawTextBytes = null;
 
   try {
+    // 1) .txt 파일 직접 열기
+    if (TEXT_EXT_REGEX.test(file.name)) {
+      const buffer = await file.arrayBuffer();
+      openTextContent(file, new Uint8Array(buffer), { startMode, customToast });
+      setLoading(false);
+      state.isSwitchingVolume = false;
+      return;
+    }
+
+    // 2) .zip / .cbz 파일 열기
+    if (typeof JSZip === "undefined") {
+      setLoading(false);
+      state.isSwitchingVolume = false;
+      showToast("JSZip 라이브러리를 불러오지 못했습니다");
+      return;
+    }
+
     const zip = await JSZip.loadAsync(file);
     const imageEntries = [];
+    const textEntries = [];
 
     zip.forEach((_, zipEntry) => {
       if (isValidImageEntry(zipEntry)) {
         imageEntries.push(zipEntry);
+      } else if (isValidTextEntry(zipEntry)) {
+        textEntries.push(zipEntry);
       }
     });
+
+    // 이미지 없이 .txt만 들어있는 압축 파일 -> 텍스트 뷰어 자동 전환
+    if (imageEntries.length === 0 && textEntries.length > 0) {
+      textEntries.sort((a, b) => naturalCollator.compare(a.name, b.name));
+      const separator = new TextEncoder().encode("\n\n────────────────────\n\n");
+      const byteChunks = [];
+      for (let i = 0; i < textEntries.length; i += 1) {
+        if (i > 0) byteChunks.push(separator);
+        const bytes = await textEntries[i].async("uint8array");
+        byteChunks.push(bytes);
+      }
+      openTextContent(file, concatUint8Arrays(byteChunks), { startMode, customToast });
+      setLoading(false);
+      state.isSwitchingVolume = false;
+      return;
+    }
 
     if (imageEntries.length === 0) {
       setLoading(false);
       state.isSwitchingVolume = false;
-      if (state.entries.length === 0) {
+      if (state.entries.length === 0 && !state.rawTextBytes) {
         if (welcomeScreen) welcomeScreen.hidden = false;
         if (viewerStage) viewerStage.hidden = true;
       }
-      showToast("지원하는 이미지(.jpg/.png/.webp)가 없습니다");
+      showToast("지원하는 이미지 또는 텍스트(.txt)가 없습니다");
       return;
     }
 
     // Natural Sort (1.jpg, 2.jpg, ..., 10.jpg)
     imageEntries.sort((a, b) => naturalCollator.compare(a.name, b.name));
 
+    setReaderMode("comic");
     state.fileKey = makeFileKey(file);
     state.fileName = formatVolumeTitle(file.name);
     state.entries = imageEntries;
@@ -662,11 +958,11 @@ async function openComicFile(file, { startMode = "resume", customToast = "" } = 
   } catch (err) {
     setLoading(false);
     state.isSwitchingVolume = false;
-    if (state.entries.length === 0) {
+    if (state.entries.length === 0 && !state.rawTextBytes) {
       if (welcomeScreen) welcomeScreen.hidden = false;
       if (viewerStage) viewerStage.hidden = true;
     }
-    showToast("ZIP/CBZ 파일을 열 수 없습니다");
+    showToast("파일을 열 수 없습니다");
   }
 }
 
@@ -795,8 +1091,115 @@ function bindEvents() {
     showToast(state.direction === "rtl" ? "우→좌 넘김 (일본만화)" : "좌→우 넘김 (한국만화)");
   });
 
+  // 텍스트 뷰어 스크롤 진행률 추적 & 저장
+  const textStage = document.getElementById("text-stage");
+  textStage?.addEventListener(
+    "scroll",
+    () => {
+      if (state.readerMode !== "text") return;
+      state.textScrollRatio = getTextScrollRatio();
+      updateHudUI();
+      if (state.scrollSaveTimer) clearTimeout(state.scrollSaveTimer);
+      state.scrollSaveTimer = setTimeout(saveProgress, 250);
+    },
+    { passive: true }
+  );
+
+  // 텍스트 뷰어 중앙 터치로 HUD 토글 (스크롤과 구분)
+  let tapStartX = 0;
+  let tapStartY = 0;
+  let tapStartTime = 0;
+
+  textStage?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button, a, input")) return;
+    tapStartX = e.clientX;
+    tapStartY = e.clientY;
+    tapStartTime = Date.now();
+  });
+
+  textStage?.addEventListener("pointerup", (e) => {
+    if (state.readerMode !== "text") return;
+    if (e.target.closest("button, a, input")) return;
+    const dx = Math.abs(e.clientX - tapStartX);
+    const dy = Math.abs(e.clientY - tapStartY);
+    const elapsed = Date.now() - tapStartTime;
+    const selection = window.getSelection?.();
+    const hasSelection = selection && selection.toString().length > 0;
+
+    if (!hasSelection && dx < 10 && dy < 10 && elapsed < 350) {
+      const vw = window.innerWidth || 1;
+      const relX = e.clientX / vw;
+      if (relX >= 0.2 && relX <= 0.8) {
+        setHudVisible(!state.hudVisible);
+      }
+    }
+  });
+
+  // 텍스트 스크롤 슬라이더
+  const textSlider = document.getElementById("text-slider");
+  textSlider?.addEventListener("input", (e) => {
+    const val = parseInt(e.target.value, 10);
+    if (Number.isInteger(val)) {
+      setTextScrollRatio(val / 1000);
+      updateHudUI();
+    }
+  });
+  textSlider?.addEventListener("change", saveProgress);
+
+  // 텍스트 테마 3단 전환 (다크 -> 세피아 -> 라이트)
+  document.getElementById("btn-text-theme")?.addEventListener("click", () => {
+    const idx = TEXT_THEMES.indexOf(state.textTheme);
+    state.textTheme = TEXT_THEMES[(idx + 1) % TEXT_THEMES.length];
+    applyTextAppearance();
+    savePrefs();
+    updateHudUI();
+    showToast(`테마: ${TEXT_THEME_LABELS[state.textTheme]}`);
+  });
+
+  // 텍스트 글자 크기 조절 (14px ~ 28px)
+  const adjustFontSize = (delta) => {
+    const next = Math.max(
+      TEXT_FONT_MIN,
+      Math.min(TEXT_FONT_MAX, state.textFontSize + delta)
+    );
+    if (next === state.textFontSize) return;
+    const prevRatio = getTextScrollRatio();
+    state.textFontSize = next;
+    applyTextAppearance();
+    savePrefs();
+    requestAnimationFrame(() => {
+      setTextScrollRatio(prevRatio);
+      updateHudUI();
+    });
+  };
+  document.getElementById("btn-font-dec")?.addEventListener("click", () => adjustFontSize(-TEXT_FONT_STEP));
+  document.getElementById("btn-font-inc")?.addEventListener("click", () => adjustFontSize(TEXT_FONT_STEP));
+
+  // 텍스트 인코딩 수동 전환 (UTF-8 <-> EUC-KR)
+  document.getElementById("btn-text-encoding")?.addEventListener("click", () => {
+    if (!state.rawTextBytes) return;
+    const prevRatio = getTextScrollRatio();
+    const nextEnc = state.textEncoding === "utf-8" ? "euc-kr" : "utf-8";
+    const { text, encoding } = decodeTextBytes(state.rawTextBytes, nextEnc);
+    state.textEncoding = encoding;
+    const textBody = document.getElementById("text-body");
+    if (textBody) textBody.textContent = text;
+    saveProgress();
+    requestAnimationFrame(() => {
+      setTextScrollRatio(prevRatio);
+      updateHudUI();
+    });
+    showToast(`인코딩 전환: ${encoding.toUpperCase()}`);
+  });
+
+  // 텍스트 권 이동 버튼 (최하단 & HUD)
+  document.getElementById("btn-text-prev-vol")?.addEventListener("click", () => openAdjacentVolume(-1));
+  document.getElementById("btn-text-next-vol")?.addEventListener("click", () => openAdjacentVolume(1));
+  document.getElementById("btn-hud-next-vol")?.addEventListener("click", () => openAdjacentVolume(1));
+
   // 키보드 지원 (데스크톱/블루투스 리모컨)
   document.addEventListener("keydown", (e) => {
+    if (state.readerMode === "text") return;
     if (state.entries.length === 0) return;
     if (e.key === "ArrowLeft") {
       if (state.direction === "rtl") goNext();
@@ -809,8 +1212,14 @@ function bindEvents() {
     }
   });
 
-  // 페이지 종료 시 메모리 정리
-  window.addEventListener("beforeunload", revokeAllUrls);
+  // 페이지 이탈 시 진행률 저장 및 메모리 정리
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") saveProgress();
+  });
+  window.addEventListener("beforeunload", () => {
+    saveProgress();
+    revokeAllUrls();
+  });
 }
 
 /* ==================== SERVICE WORKER ==================== */
