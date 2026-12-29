@@ -1,9 +1,9 @@
-const CACHE_NAME = "fold-comic-viewer-v2";
+const CACHE_NAME = "fold-comic-viewer-v3";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=2",
-  "./app.js?v=2",
+  "./styles.css?v=3",
+  "./app.js?v=3",
   "./manifest.json",
   "./icon.svg",
   "./lib/jszip.min.js"

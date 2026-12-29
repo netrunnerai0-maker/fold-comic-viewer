@@ -17,13 +17,16 @@ const state = {
   fileName: "",
   entries: [], // 정렬된 JSZipObject 배열 (이미지만)
   currentPage: 0, // 0-based 현재 기준 페이지
-  viewMode: "double", // "double" | "single"
+  currentSpread: [], // 현재 화면에 표시 중인 페이지 인덱스 배열 (1장 또는 2장)
+  viewMode: "double", // "double" (2쪽 자동) | "single" (1쪽 고정)
+  autoSpread: true, // true: 가로 이미지(naturalWidth > naturalHeight) 자동 단독 표시
   coverOffset: true, // true: 1p 단독 후 2-3, 4-5 / false: 1-2, 3-4
   direction: "rtl", // "rtl" (우->좌 일본만화) | "ltr" (좌->우 한국만화)
   hudVisible: false,
   renderToken: 0,
   urlCache: new Map(), // pageIndex -> objectUrl
   pendingLoads: new Map(), // pageIndex -> Promise<string>
+  pageDimensions: new Map(), // pageIndex -> { width, height, isLandscape }
   toastTimer: null
 };
 
@@ -35,6 +38,9 @@ function loadPrefs() {
     const parsed = JSON.parse(raw);
     if (parsed.viewMode === "single" || parsed.viewMode === "double") {
       state.viewMode = parsed.viewMode;
+    }
+    if (typeof parsed.autoSpread === "boolean") {
+      state.autoSpread = parsed.autoSpread;
     }
     if (typeof parsed.coverOffset === "boolean") {
       state.coverOffset = parsed.coverOffset;
@@ -51,6 +57,7 @@ function savePrefs() {
       PREFS_STORAGE_KEY,
       JSON.stringify({
         viewMode: state.viewMode,
+        autoSpread: state.autoSpread,
         coverOffset: state.coverOffset,
         direction: state.direction
       })
@@ -89,6 +96,7 @@ function revokeAllUrls() {
   });
   state.urlCache.clear();
   state.pendingLoads.clear();
+  state.pageDimensions.clear();
 }
 
 function getKeepRange(spreadIndices) {
@@ -120,6 +128,40 @@ function getMimeType(filename) {
   return "image/jpeg";
 }
 
+function measureImageUrl(objectUrl) {
+  return new Promise((resolve) => {
+    if (!objectUrl) {
+      resolve({ width: 0, height: 0, isLandscape: false });
+      return;
+    }
+    const probe = new Image();
+    probe.onload = () => {
+      const w = probe.naturalWidth || 0;
+      const h = probe.naturalHeight || 0;
+      resolve({ width: w, height: h, isLandscape: w > h });
+    };
+    probe.onerror = () => {
+      resolve({ width: 0, height: 0, isLandscape: false });
+    };
+    probe.src = objectUrl;
+  });
+}
+
+async function ensurePageDimension(pageIndex, keepMin, keepMax) {
+  if (pageIndex < 0 || pageIndex >= state.entries.length) {
+    return { width: 0, height: 0, isLandscape: false };
+  }
+  if (state.pageDimensions.has(pageIndex)) {
+    return state.pageDimensions.get(pageIndex);
+  }
+  const url = await loadPageUrl(pageIndex, keepMin, keepMax);
+  const dim = await measureImageUrl(url);
+  if (dim.width > 0 && dim.height > 0) {
+    state.pageDimensions.set(pageIndex, dim);
+  }
+  return dim;
+}
+
 function loadPageUrl(pageIndex, keepMin, keepMax) {
   if (pageIndex < 0 || pageIndex >= state.entries.length) {
     return Promise.resolve("");
@@ -141,16 +183,16 @@ function loadPageUrl(pageIndex, keepMin, keepMax) {
       const objectUrl = URL.createObjectURL(blob);
 
       // 파일이 바뀌었거나 현재 유지 범위를 이미 벗어났다면 즉시 메모리 해제
-      const currentSpread = getSpreadPages(state.currentPage);
-      const { min, max } = getKeepRange(currentSpread);
+      const activeSpread = state.currentSpread.length > 0
+        ? state.currentSpread
+        : [state.currentPage];
+      const { min, max } = getKeepRange(activeSpread);
       const finalMin = Math.min(min, keepMin);
       const finalMax = Math.max(max, keepMax);
 
-      if (state.fileKey !== activeFileKey || pageIndex < min || pageIndex > max) {
-        if (pageIndex < finalMin || pageIndex > finalMax || state.fileKey !== activeFileKey) {
-          URL.revokeObjectURL(objectUrl);
-          return "";
-        }
+      if (state.fileKey !== activeFileKey || (pageIndex < finalMin || pageIndex > finalMax)) {
+        URL.revokeObjectURL(objectUrl);
+        return "";
       }
 
       if (state.urlCache.has(pageIndex)) {
@@ -171,7 +213,7 @@ function loadPageUrl(pageIndex, keepMin, keepMax) {
 }
 
 /* ==================== SPREAD & NAVIGATION LOGIC ==================== */
-function getSpreadPages(pageIndex) {
+function getStaticSpreadPages(pageIndex) {
   const total = state.entries.length;
   if (total === 0) return [];
 
@@ -192,12 +234,62 @@ function getSpreadPages(pageIndex) {
   return start + 1 < total ? [start, start + 1] : [start];
 }
 
+async function resolveSpreadAt(pageIndex, { alignBackward = false } = {}) {
+  const total = state.entries.length;
+  if (total === 0) return [];
+
+  const clamped = Math.max(0, Math.min(total - 1, pageIndex));
+  if (state.viewMode === "single") {
+    return [clamped];
+  }
+
+  if (!state.autoSpread) {
+    return getStaticSpreadPages(clamped);
+  }
+
+  const keepMin = Math.max(0, clamped - PRELOAD_RADIUS);
+  const keepMax = Math.min(total - 1, clamped + PRELOAD_RADIUS);
+
+  if (alignBackward) {
+    // 이전 페이지(clamped)를 끝점으로 하는 스프레드 계산
+    if (state.coverOffset && clamped === 0) return [0];
+
+    const endDim = await ensurePageDimension(clamped, keepMin, keepMax);
+    if (endDim.isLandscape) return [clamped];
+
+    const prevIdx = clamped - 1;
+    if (prevIdx < 0) return [clamped];
+    if (state.coverOffset && prevIdx === 0) return [clamped];
+
+    const prevDim = await ensurePageDimension(prevIdx, keepMin, keepMax);
+    if (prevDim.isLandscape) return [clamped];
+
+    return [prevIdx, clamped];
+  }
+
+  // 기준 페이지(clamped)에서 시작하는 스프레드 계산
+  if (state.coverOffset && clamped === 0) return [0];
+
+  const firstDim = await ensurePageDimension(clamped, keepMin, keepMax);
+  if (firstDim.isLandscape) return [clamped];
+
+  const nextIdx = clamped + 1;
+  if (nextIdx >= total) return [clamped];
+
+  const nextDim = await ensurePageDimension(nextIdx, keepMin, keepMax);
+  if (nextDim.isLandscape) return [clamped];
+
+  return [clamped, nextIdx];
+}
+
 function goNext() {
   if (state.entries.length === 0 || state.isSwitchingVolume) return;
-  const spread = getSpreadPages(state.currentPage);
+  const spread = state.currentSpread.length > 0
+    ? state.currentSpread
+    : [state.currentPage];
   const last = spread[spread.length - 1];
   if (last + 1 < state.entries.length) {
-    goToPage(last + 1);
+    goToPage(last + 1, { alignBackward: false });
     return;
   }
 
@@ -219,10 +311,12 @@ function goNext() {
 
 function goPrev() {
   if (state.entries.length === 0 || state.isSwitchingVolume) return;
-  const spread = getSpreadPages(state.currentPage);
+  const spread = state.currentSpread.length > 0
+    ? state.currentSpread
+    : [state.currentPage];
   const first = spread[0];
   if (first - 1 >= 0) {
-    goToPage(first - 1);
+    goToPage(first - 1, { alignBackward: true });
     return;
   }
 
@@ -242,19 +336,22 @@ function goPrev() {
   showToast("첫 페이지입니다");
 }
 
-function goToPage(pageIndex) {
+async function goToPage(pageIndex, { alignBackward = false } = {}) {
   if (state.entries.length === 0) return;
+  const token = ++state.renderToken;
   const clamped = Math.max(0, Math.min(state.entries.length - 1, pageIndex));
-  const spread = getSpreadPages(clamped);
+
+  const spread = await resolveSpreadAt(clamped, { alignBackward });
+  if (token !== state.renderToken) return;
+
+  state.currentSpread = spread;
   state.currentPage = spread[0];
   saveProgress();
-  renderCurrentSpread();
+  await renderSpread(spread, token);
 }
 
 /* ==================== RENDERING ==================== */
-async function renderCurrentSpread() {
-  const token = ++state.renderToken;
-  const spread = getSpreadPages(state.currentPage);
+async function renderSpread(spread, token) {
   const { min, max } = getKeepRange(spread);
 
   // 범위 밖 ObjectURL 즉시 해제
@@ -291,15 +388,25 @@ async function renderCurrentSpread() {
     }
   }
 
-  // 앞뒤 2장 백그라운드 프리로드
+  // 앞뒤 2장 백그라운드 프리로드 + 비율 캐싱
   for (let i = min; i <= max; i += 1) {
-    if (!spread.includes(i) && !state.urlCache.has(i)) {
-      loadPageUrl(i, min, max);
+    if (!spread.includes(i)) {
+      if (!state.urlCache.has(i)) {
+        loadPageUrl(i, min, max).then((url) => {
+          if (url && !state.pageDimensions.has(i)) {
+            measureImageUrl(url).then((dim) => {
+              if (dim.width > 0 && dim.height > 0) {
+                state.pageDimensions.set(i, dim);
+              }
+            });
+          }
+        });
+      }
     }
   }
 }
 
-function updateHudUI(spread = getSpreadPages(state.currentPage)) {
+function updateHudUI(spread = state.currentSpread) {
   const total = state.entries.length;
   const volIndicatorEl = document.getElementById("vol-indicator");
   const fileTitleEl = document.getElementById("file-title");
@@ -310,6 +417,8 @@ function updateHudUI(spread = getSpreadPages(state.currentPage)) {
 
   const btnView = document.getElementById("btn-toggle-view");
   const labelView = document.getElementById("label-view");
+  const btnAutoSpread = document.getElementById("btn-toggle-autospread");
+  const labelAutoSpread = document.getElementById("label-autospread");
   const btnCover = document.getElementById("btn-toggle-cover");
   const labelCover = document.getElementById("label-cover");
   const btnDir = document.getElementById("btn-toggle-dir");
@@ -341,14 +450,20 @@ function updateHudUI(spread = getSpreadPages(state.currentPage)) {
   if (sliderCurrentEl) sliderCurrentEl.textContent = `${state.currentPage + 1}p`;
   if (sliderTotalEl) sliderTotalEl.textContent = `${total}p`;
 
+  const isDouble = state.viewMode === "double";
+
   if (btnView && labelView) {
-    const isDouble = state.viewMode === "double";
     btnView.classList.toggle("is-active", isDouble);
-    labelView.textContent = isDouble ? "2쪽 펼침" : "1쪽 보기";
+    labelView.textContent = isDouble ? "2쪽 자동" : "1쪽 고정";
+  }
+
+  if (btnAutoSpread && labelAutoSpread) {
+    btnAutoSpread.disabled = !isDouble;
+    btnAutoSpread.classList.toggle("is-active", isDouble && state.autoSpread);
+    labelAutoSpread.textContent = state.autoSpread ? "ON" : "OFF";
   }
 
   if (btnCover && labelCover) {
-    const isDouble = state.viewMode === "double";
     btnCover.disabled = !isDouble;
     btnCover.classList.toggle("is-active", isDouble && state.coverOffset);
     labelCover.textContent = state.coverOffset ? "ON" : "OFF";
@@ -473,20 +588,18 @@ async function openComicFile(file, { startMode = "resume", customToast = "" } = 
 
     let targetPage = 0;
     let resumed = false;
+    let alignBackward = false;
     if (startMode === "last") {
       targetPage = imageEntries.length - 1;
+      alignBackward = true;
     } else if (startMode === "resume") {
       const savedPage = loadSavedProgress(state.fileKey, imageEntries.length);
       targetPage = savedPage;
       resumed = savedPage > 0;
     }
 
-    const initialSpread = getSpreadPages(targetPage);
-    state.currentPage = initialSpread[0];
-    saveProgress();
-
     setHudVisible(false);
-    await renderCurrentSpread();
+    await goToPage(targetPage, { alignBackward });
     setLoading(false);
     state.isSwitchingVolume = false;
 
@@ -594,12 +707,21 @@ function bindEvents() {
     }
   });
 
-  // 1쪽 / 2쪽 토글
+  // 2쪽 자동 / 1쪽 고정 토글
   document.getElementById("btn-toggle-view")?.addEventListener("click", () => {
     state.viewMode = state.viewMode === "double" ? "single" : "double";
     savePrefs();
     goToPage(state.currentPage);
-    showToast(state.viewMode === "double" ? "2쪽 펼침 보기" : "1쪽 보기");
+    showToast(state.viewMode === "double" ? "2쪽 자동 보기" : "1쪽 고정 보기 (합본용)");
+  });
+
+  // 가로 이미지 자동 단독 표시 토글
+  document.getElementById("btn-toggle-autospread")?.addEventListener("click", () => {
+    if (state.viewMode !== "double") return;
+    state.autoSpread = !state.autoSpread;
+    savePrefs();
+    goToPage(state.currentPage);
+    showToast(state.autoSpread ? "가로 이미지 단독 표시 ON" : "가로 이미지 단독 표시 OFF");
   });
 
   // 표지 오프셋 토글
@@ -615,7 +737,10 @@ function bindEvents() {
   document.getElementById("btn-toggle-dir")?.addEventListener("click", () => {
     state.direction = state.direction === "rtl" ? "ltr" : "rtl";
     savePrefs();
-    renderCurrentSpread();
+    if (state.currentSpread.length > 0) {
+      const token = ++state.renderToken;
+      renderSpread(state.currentSpread, token);
+    }
     showToast(state.direction === "rtl" ? "우→좌 넘김 (일본만화)" : "좌→우 넘김 (한국만화)");
   });
 
