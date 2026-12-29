@@ -500,6 +500,53 @@ function showToast(message) {
   }, 1800);
 }
 
+/* ==================== FULLSCREEN API ==================== */
+function getFullscreenElement() {
+  return (
+    document.fullscreenElement ||
+    document.webkitFullscreenElement ||
+    document.msFullscreenElement ||
+    null
+  );
+}
+
+function updateFullscreenButton() {
+  const btn = document.getElementById("btn-fullscreen");
+  if (!btn) return;
+  const active = Boolean(getFullscreenElement());
+  btn.textContent = active ? "전체화면 해제" : "전체화면";
+  btn.classList.toggle("is-active-fs", active);
+}
+
+async function toggleFullscreen() {
+  const docEl = document.documentElement;
+  try {
+    if (!getFullscreenElement()) {
+      const req =
+        docEl.requestFullscreen ||
+        docEl.webkitRequestFullscreen ||
+        docEl.msRequestFullscreen;
+      if (req) {
+        await req.call(docEl);
+      } else {
+        showToast("이 브라우저는 전체화면 API를 지원하지 않습니다");
+      }
+    } else {
+      const exit =
+        document.exitFullscreen ||
+        document.webkitExitFullscreen ||
+        document.msExitFullscreen;
+      if (exit) {
+        await exit.call(document);
+      }
+    }
+  } catch (_) {
+    showToast("전체화면 전환에 실패했습니다");
+  } finally {
+    updateFullscreenButton();
+  }
+}
+
 /* ==================== ZIP / CBZ PLAYLIST & LOADING ==================== */
 function formatVolumeTitle(filename) {
   return String(filename || "").replace(/\.(zip|cbz)$/i, "");
@@ -644,6 +691,10 @@ function bindEvents() {
   document.getElementById("btn-open-another")?.addEventListener("click", triggerFilePicker);
   document.getElementById("btn-open-folder-initial")?.addEventListener("click", triggerFolderPicker);
   document.getElementById("btn-open-folder")?.addEventListener("click", triggerFolderPicker);
+  document.getElementById("btn-fullscreen")?.addEventListener("click", toggleFullscreen);
+
+  document.addEventListener("fullscreenchange", updateFullscreenButton);
+  document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
 
   fileInput?.addEventListener("change", (e) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -776,6 +827,7 @@ function init() {
   loadPrefs();
   bindEvents();
   updateHudUI([]);
+  updateFullscreenButton();
   registerServiceWorker();
 }
 
