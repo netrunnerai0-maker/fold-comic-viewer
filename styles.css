@@ -216,6 +216,41 @@ button {
   overflow: hidden;
 }
 
+.split-frame {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* 가로 이미지 절반 분할 보기 (CSS 클리핑) */
+.split-frame.is-split {
+  width: min(100vw, calc(100dvh * var(--split-aspect, 0.71)));
+  height: min(100dvh, calc(100vw / var(--split-aspect, 0.71)));
+  display: block;
+  position: relative;
+  overflow: hidden;
+}
+
+.split-frame.is-split .page-img {
+  width: 200%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  object-position: left center;
+}
+
+.split-frame.is-split.is-half-left .page-img {
+  transform: translateX(0%);
+}
+
+.split-frame.is-split.is-half-right .page-img {
+  transform: translateX(-50%);
+}
+
 /* 양면 보기(2쪽) */
 .spread-container.is-double .page-slot {
   width: 50%;
@@ -627,9 +662,22 @@ button {
   gap: 8px;
 }
 
+.controls-row.comic-controls-row {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+@media (max-width: 560px) {
+  .controls-row.comic-controls-row {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
 @media (max-width: 480px) {
   .controls-row {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .controls-row.comic-controls-row {
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 

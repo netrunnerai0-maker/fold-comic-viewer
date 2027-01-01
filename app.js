@@ -25,8 +25,10 @@ const state = {
   fileName: "",
   entries: [], // 정렬된 JSZipObject 배열 (이미지만)
   currentPage: 0, // 0-based 현재 기준 페이지
+  subPage: 0, // 가로 이미지 분할 보기 시 0(첫 절반) | 1(다음 절반)
   currentSpread: [], // 현재 화면에 표시 중인 페이지 인덱스 배열 (1장 또는 2장)
   viewMode: "double", // "double" (2쪽 자동) | "single" (1쪽 고정)
+  splitSpread: false, // true: 가로 이미지(naturalWidth > naturalHeight) 좌/우 절반 분할 표시
   autoSpread: true, // true: 가로 이미지(naturalWidth > naturalHeight) 자동 단독 표시
   coverOffset: true, // true: 1p 단독 후 2-3, 4-5 / false: 1-2, 3-4
   direction: "rtl", // "rtl" (우->좌 일본만화) | "ltr" (좌->우 한국만화)
@@ -53,6 +55,9 @@ function loadPrefs() {
     const parsed = JSON.parse(raw);
     if (parsed.viewMode === "single" || parsed.viewMode === "double") {
       state.viewMode = parsed.viewMode;
+    }
+    if (typeof parsed.splitSpread === "boolean") {
+      state.splitSpread = parsed.splitSpread;
     }
     if (typeof parsed.autoSpread === "boolean") {
       state.autoSpread = parsed.autoSpread;
@@ -82,6 +87,7 @@ function savePrefs() {
       PREFS_STORAGE_KEY,
       JSON.stringify({
         viewMode: state.viewMode,
+        splitSpread: state.splitSpread,
         autoSpread: state.autoSpread,
         coverOffset: state.coverOffset,
         direction: state.direction,
@@ -99,12 +105,24 @@ function makeFileKey(file) {
 function loadSavedProgress(fileKey, totalPages) {
   try {
     const raw = localStorage.getItem(fileKey);
+    if (!raw) return { page: 0, subPage: 0 };
+    if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.type === "comic") {
+        const page = parseInt(parsed.page, 10);
+        const subPage = parsed.subPage === 1 ? 1 : 0;
+        if (Number.isInteger(page) && page >= 0 && page < totalPages) {
+          return { page, subPage };
+        }
+      }
+      return { page: 0, subPage: 0 };
+    }
     const parsed = parseInt(raw, 10);
     if (Number.isInteger(parsed) && parsed >= 0 && parsed < totalPages) {
-      return parsed;
+      return { page: parsed, subPage: 0 };
     }
   } catch (_) {}
-  return 0;
+  return { page: 0, subPage: 0 };
 }
 
 function loadSavedTextProgress(fileKey) {
@@ -140,7 +158,14 @@ function saveProgress() {
         })
       );
     } else if (state.entries.length > 0) {
-      localStorage.setItem(state.fileKey, String(state.currentPage));
+      localStorage.setItem(
+        state.fileKey,
+        JSON.stringify({
+          type: "comic",
+          page: state.currentPage,
+          subPage: state.subPage
+        })
+      );
     }
   } catch (_) {}
 }
@@ -301,7 +326,8 @@ async function resolveSpreadAt(pageIndex, { alignBackward = false } = {}) {
     return [clamped];
   }
 
-  if (!state.autoSpread) {
+  // 분할 보기(splitSpread)가 켜져 있거나 autoSpread가 켜져 있으면 가로 이미지는 단독(1장) 처리
+  if (!state.autoSpread && !state.splitSpread) {
     return getStaticSpreadPages(clamped);
   }
 
@@ -340,14 +366,31 @@ async function resolveSpreadAt(pageIndex, { alignBackward = false } = {}) {
   return [clamped, nextIdx];
 }
 
+function isSplitActiveForSpread(spread = state.currentSpread) {
+  if (state.readerMode !== "comic" || !state.splitSpread) return false;
+  if (spread.length !== 1) return false;
+  const dim = state.pageDimensions.get(spread[0]);
+  return Boolean(dim && dim.isLandscape);
+}
+
 function goNext() {
   if (state.entries.length === 0 || state.isSwitchingVolume) return;
   const spread = state.currentSpread.length > 0
     ? state.currentSpread
     : [state.currentPage];
+
+  // 가로 이미지 분할 보기 중 첫 번째 절반(0)이면 같은 이미지의 두 번째 절반(1)으로 이동
+  if (isSplitActiveForSpread(spread) && state.subPage === 0) {
+    state.subPage = 1;
+    saveProgress();
+    const token = ++state.renderToken;
+    renderSpread(spread, token);
+    return;
+  }
+
   const last = spread[spread.length - 1];
   if (last + 1 < state.entries.length) {
-    goToPage(last + 1, { alignBackward: false });
+    goToPage(last + 1, { alignBackward: false, subPage: 0 });
     return;
   }
 
@@ -372,9 +415,19 @@ function goPrev() {
   const spread = state.currentSpread.length > 0
     ? state.currentSpread
     : [state.currentPage];
+
+  // 가로 이미지 분할 보기 중 두 번째 절반(1)이면 같은 이미지의 첫 번째 절반(0)으로 이동
+  if (isSplitActiveForSpread(spread) && state.subPage === 1) {
+    state.subPage = 0;
+    saveProgress();
+    const token = ++state.renderToken;
+    renderSpread(spread, token);
+    return;
+  }
+
   const first = spread[0];
   if (first - 1 >= 0) {
-    goToPage(first - 1, { alignBackward: true });
+    goToPage(first - 1, { alignBackward: true, subPage: "auto-last" });
     return;
   }
 
@@ -394,7 +447,7 @@ function goPrev() {
   showToast("첫 페이지입니다");
 }
 
-async function goToPage(pageIndex, { alignBackward = false } = {}) {
+async function goToPage(pageIndex, { alignBackward = false, subPage = 0 } = {}) {
   if (state.entries.length === 0) return;
   const token = ++state.renderToken;
   const clamped = Math.max(0, Math.min(state.entries.length - 1, pageIndex));
@@ -402,13 +455,50 @@ async function goToPage(pageIndex, { alignBackward = false } = {}) {
   const spread = await resolveSpreadAt(clamped, { alignBackward });
   if (token !== state.renderToken) return;
 
+  // 분할 보기가 켜져 있고 1장 표시라면 이미지 비율을 확정해 subPage 결정
+  let resolvedSubPage = 0;
+  if (state.splitSpread && spread.length === 1) {
+    const { min, max } = getKeepRange(spread);
+    const dim = await ensurePageDimension(spread[0], min, max);
+    if (token !== state.renderToken) return;
+    if (dim.isLandscape) {
+      if (subPage === "auto-last" || subPage === 1) {
+        resolvedSubPage = 1;
+      }
+    }
+  }
+
   state.currentSpread = spread;
   state.currentPage = spread[0];
+  state.subPage = resolvedSubPage;
   saveProgress();
   await renderSpread(spread, token);
 }
 
 /* ==================== RENDERING ==================== */
+function applySplitFrameStyle(spread) {
+  const splitFrame = document.getElementById("split-frame");
+  if (!splitFrame) return;
+
+  if (!isSplitActiveForSpread(spread)) {
+    splitFrame.classList.remove("is-split", "is-half-left", "is-half-right");
+    splitFrame.style.removeProperty("--split-aspect");
+    return;
+  }
+
+  const dim = state.pageDimensions.get(spread[0]);
+  const halfAspect = dim && dim.height > 0 ? (dim.width / 2) / dim.height : 0.71;
+
+  // 읽기 방향 연동: RTL(우->좌)은 0=오른쪽, 1=왼쪽 / LTR(좌->우)은 0=왼쪽, 1=오른쪽
+  const showRightHalf =
+    state.direction === "rtl" ? state.subPage === 0 : state.subPage === 1;
+
+  splitFrame.style.setProperty("--split-aspect", String(halfAspect));
+  splitFrame.classList.add("is-split");
+  splitFrame.classList.toggle("is-half-right", showRightHalf);
+  splitFrame.classList.toggle("is-half-left", !showRightHalf);
+}
+
 async function renderSpread(spread, token) {
   const { min, max } = getKeepRange(spread);
 
@@ -430,11 +520,13 @@ async function renderSpread(spread, token) {
   if (spread.length === 1) {
     spreadContainer.classList.remove("is-double");
     spreadContainer.classList.add("is-single");
+    applySplitFrameStyle(spread);
     imgLeft.src = urls[0] || "";
     imgRight.removeAttribute("src");
   } else {
     spreadContainer.classList.remove("is-single");
     spreadContainer.classList.add("is-double");
+    applySplitFrameStyle([]);
     if (state.direction === "rtl") {
       // 우->좌 (일본만화): 앞 페이지가 오른쪽, 다음 페이지가 왼쪽
       imgRight.src = urls[0] || "";
@@ -515,6 +607,8 @@ function updateHudUI(spread = state.currentSpread) {
 
   const btnView = document.getElementById("btn-toggle-view");
   const labelView = document.getElementById("label-view");
+  const btnSplit = document.getElementById("btn-toggle-split");
+  const labelSplit = document.getElementById("label-split");
   const btnAutoSpread = document.getElementById("btn-toggle-autospread");
   const labelAutoSpread = document.getElementById("label-autospread");
   const btnCover = document.getElementById("btn-toggle-cover");
@@ -524,7 +618,9 @@ function updateHudUI(spread = state.currentSpread) {
 
   let spreadLabel = "0";
   if (spread.length === 1) {
-    spreadLabel = `${spread[0] + 1}`;
+    spreadLabel = isSplitActiveForSpread(spread)
+      ? `${spread[0] + 1} (${state.subPage + 1}/2)`
+      : `${spread[0] + 1}`;
   } else if (spread.length === 2) {
     spreadLabel = `${spread[0] + 1}-${spread[1] + 1}`;
   }
@@ -542,6 +638,11 @@ function updateHudUI(spread = state.currentSpread) {
   if (btnView && labelView) {
     btnView.classList.toggle("is-active", isDouble);
     labelView.textContent = isDouble ? "2쪽 자동" : "1쪽 고정";
+  }
+
+  if (btnSplit && labelSplit) {
+    btnSplit.classList.toggle("is-active", state.splitSpread);
+    labelSplit.textContent = state.splitSpread ? "ON" : "OFF";
   }
 
   if (btnAutoSpread && labelAutoSpread) {
@@ -930,19 +1031,22 @@ async function openComicFile(file, { startMode = "resume", customToast = "" } = 
     state.entries = imageEntries;
 
     let targetPage = 0;
+    let targetSubPage = 0;
     let resumed = false;
     let alignBackward = false;
     if (startMode === "last") {
       targetPage = imageEntries.length - 1;
+      targetSubPage = "auto-last";
       alignBackward = true;
     } else if (startMode === "resume") {
-      const savedPage = loadSavedProgress(state.fileKey, imageEntries.length);
-      targetPage = savedPage;
-      resumed = savedPage > 0;
+      const saved = loadSavedProgress(state.fileKey, imageEntries.length);
+      targetPage = saved.page;
+      targetSubPage = saved.subPage;
+      resumed = saved.page > 0 || saved.subPage > 0;
     }
 
     setHudVisible(false);
-    await goToPage(targetPage, { alignBackward });
+    await goToPage(targetPage, { alignBackward, subPage: targetSubPage });
     setLoading(false);
     state.isSwitchingVolume = false;
 
@@ -1058,8 +1162,16 @@ function bindEvents() {
   document.getElementById("btn-toggle-view")?.addEventListener("click", () => {
     state.viewMode = state.viewMode === "double" ? "single" : "double";
     savePrefs();
-    goToPage(state.currentPage);
+    goToPage(state.currentPage, { subPage: state.subPage });
     showToast(state.viewMode === "double" ? "2쪽 자동 보기" : "1쪽 고정 보기 (합본용)");
+  });
+
+  // 양면 스캔 절반 분할 보기 (Split Spread) 토글
+  document.getElementById("btn-toggle-split")?.addEventListener("click", () => {
+    state.splitSpread = !state.splitSpread;
+    savePrefs();
+    goToPage(state.currentPage, { subPage: 0 });
+    showToast(state.splitSpread ? "분할 보기 ON (가로 이미지 좌/우 분할)" : "분할 보기 OFF");
   });
 
   // 가로 이미지 자동 단독 표시 토글

@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png" />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <link rel="stylesheet" href="./styles.css?v=6" />
 </head>
 <body>
   <input
@@ -82,7 +82,9 @@
     <main id="viewer-stage" class="viewer-stage" hidden aria-label="만화 보기 영역">
       <div id="spread-container" class="spread-container">
         <div id="slot-left" class="page-slot is-left">
-          <img id="img-left" class="page-img" alt="" draggable="false" />
+          <div id="split-frame" class="split-frame">
+            <img id="img-left" class="page-img" alt="" draggable="false" />
+          </div>
         </div>
         <div id="slot-right" class="page-slot is-right">
           <img id="img-right" class="page-img" alt="" draggable="false" />
@@ -151,10 +153,15 @@
             <span id="slider-total" class="slider-label">1p</span>
           </div>
 
-          <div class="controls-row">
+          <div class="controls-row comic-controls-row">
             <button type="button" id="btn-toggle-view" class="hud-toggle-btn is-active">
               <span class="toggle-title">보기</span>
               <strong id="label-view">2쪽 자동</strong>
+            </button>
+
+            <button type="button" id="btn-toggle-split" class="hud-toggle-btn">
+              <span class="toggle-title">분할 보기</span>
+              <strong id="label-split">OFF</strong>
             </button>
 
             <button type="button" id="btn-toggle-autospread" class="hud-toggle-btn is-active">
@@ -221,6 +228,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="./lib/jszip.min.js"></script>
-  <script src="./app.js?v=5"></script>
+  <script src="./app.js?v=6"></script>
 </body>
 </html>
